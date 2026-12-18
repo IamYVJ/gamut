@@ -1,0 +1,39 @@
+# ============================================================
+# Run the headless engine + server tests on every push and pull request.
+#
+# server.yml only fires for server/** and engine.js, but the harness also
+# checks script.js and index.html (engine <-> script.js formula parity, the
+# GAMES registry, that index.html loads engine.js, the P2P host re-scoring).
+# A client-only change can break those, so this runs for every path.
+#
+# The harness needs no npm install: it drives rooms.js / session.js /
+# engine.js directly and never imports `ws`.
+# ============================================================
+name: Tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch: {}
+
+concurrency:
+  group: gamut-tests-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20      # server/package.json engines: >=20
+
+      - name: Run tests
+        run: node scripts/test-server.js

@@ -11,6 +11,9 @@
      6.  Angle mode (reproduce a needle angle)
      6b. Pitch mode (match a tone by ear)
      6c. Tempo mode (match a metronome)
+     6d. Spatial modes (Length / Area / Proportion / Speed)
+     6e. Judgement modes (Trajectory / Fraction / Volume / Curve / Stopwatch),
+         which call engine.js (window.Engine) directly — no local copies
      7.  Game registry + home grid
      8.  Multiplayer (WebRTC peer-to-peer, host-authoritative star)
      9.  Actions + theme + boot
@@ -1332,10 +1335,11 @@ function lengthRespond(actualPct) {
    rather than at the midpoint for the same reason buildValueSlider takes
    `hideUntilInput`: a visible default anchors the guess. Submission stays
    blocked until the slider actually moves. */
-function buildLengthMatcher(mount) {
+function buildLengthMatcher(mount, prefixHTML = '') {   // prefix: Curve draws its curve above the bar
   mount.classList.add('estimate', 'estimate--spatial');
   const init = Math.round((LENGTH_GUESS_MIN + LENGTH_GUESS_MAX) / 2);
   mount.innerHTML = `
+    ${prefixHTML}
     ${lineMarkup(0, 'stim-line-box--guess is-empty')}
     <input class="range" type="range" min="${LENGTH_GUESS_MIN}" max="${LENGTH_GUESS_MAX}"
            step="0.5" value="${init}" aria-label="Line length" />`;
@@ -1722,6 +1726,532 @@ function speedResult(p, guessPct) {
 }
 
 
+/* ---------- 6e. Judgement modes (Trajectory / Fraction / Volume / Curve / Stopwatch) ----------
+   Five tests of perceptual JUDGEMENT rather than pure recall: extrapolate a
+   flight, place a fraction by eye, read volume through a shaped glass, unroll a
+   curve, keep time in your head.
+
+   Unlike the ten modes above, these keep NO private copies of their maths:
+   params, scoring and the vessel/curve geometry all come from engine.js
+   (window.Engine) — the same code the server re-scores with. The test harness
+   fails if a copy appears here.
+
+   Each mode is one `playX(p, respond)` that renders a round from params and
+   hands its guess UI to `respond({ title, sub, build, submitLabel })`.
+   Single-player passes spRespond (→ result screen), multiplayer passes
+   mpRespondWith (→ score + submit), so both run the very same round. */
+
+const spRespond = (onSubmit) => (opts) => runRespond({ ...opts, onSubmit });
+const mpRespondWith = (score) => (opts) =>
+  mpRespond({ ...opts, scoreGuess: (g) => ({ score: score(g), guessValue: g }) });
+
+function startJudgement(key, play, result) {
+  state.gameKey = key;
+  state.again = () => startJudgement(key, play, result);
+  const p = Engine.generateParams(key);
+  play(p, spRespond((g) => result(p, g)));
+}
+
+/* The detail line under a score ("off by 3.1%"), shared by the result screen
+   and the multiplayer leaderboard so both always say the same thing. */
+function judgementDetail(key, p, g) {
+  const r = Engine.scoreGuess(key, p, g);
+  if (!r) return '';
+  switch (key) {
+    case 'trajectory': return `off by ${round1(r.delta)}% of the field`;
+    case 'fraction':   return `off by ${round1(r.delta)}% of the line`;
+    case 'volume':     return `off by ${round1(r.delta)} points of volume`;
+    case 'curve':      return `off by ${round1(r.delta)}%`;
+    case 'stopwatch':
+      return r.delta < 0.005 ? 'dead on' : `${Number(g) < p.targetSec ? 'early' : 'late'} by ${r.delta.toFixed(2)}s`;
+    default: return '';
+  }
+}
+
+function judgementResult(key, p, g, compareHTML) {
+  const { score } = Engine.scoreGuess(key, p, g) || { score: 0 };
+  showResult({
+    compareClass: 'result-compare--values',
+    compareHTML,
+    score,
+    label: qualitative(score),
+    detail: judgementDetail(key, p, g)
+  });
+}
+
+/* Let the player grab the picture itself: pointer drags on `el` drive a range
+   input, which stays the single source of truth (and the keyboard / screen-
+   reader path). `from`/`to` say which slice of the element maps to the input's
+   min→max: left→right for axis 'x', bottom→top for axis 'y'. */
+function bindScrub(el, input, { axis = 'x', from = 0, to = 1 } = {}) {
+  const min = Number(input.min), max = Number(input.max);
+  const set = (e) => {
+    const r = el.getBoundingClientRect();
+    const raw = axis === 'x' ? (e.clientX - r.left) / r.width : 1 - (e.clientY - r.top) / r.height;
+    const f = clamp((raw - from) / (to - from), 0, 1);
+    input.value = String(min + f * (max - min));
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+  };
+  el.style.touchAction = 'none';
+  el.addEventListener('pointerdown', (e) => {
+    e.preventDefault();
+    try { el.setPointerCapture(e.pointerId); } catch { /* synthetic event */ }
+    set(e);
+    const move = (ev) => set(ev);
+    const up = () => {
+      el.removeEventListener('pointermove', move);
+      el.removeEventListener('pointerup', up);
+      el.removeEventListener('pointercancel', up);
+    };
+    el.addEventListener('pointermove', move);
+    el.addEventListener('pointerup', up);
+    el.addEventListener('pointercancel', up);
+  });
+}
+
+
+/* ----- Trajectory: a ball vanishes mid-flight — where does it land? -----
+   The arc is a symmetric parabola from launchPct to landPct along the ground,
+   peaking apexPct above it. landPct is a PARAM, so every peer (and the server)
+   scores against one number; the drawing is derived from it, never the reverse. */
+
+function trajPoint(p, s) {
+  const x = p.launchPct + (p.landPct - p.launchPct) * s;
+  const y = Engine.TRAJ_GROUND_PCT - 4 * p.apexPct * s * (1 - s);
+  return [x, y];
+}
+
+function trajPath(p, s0, s1, steps = 48) {
+  let d = '';
+  for (let i = 0; i <= steps; i++) {
+    const [x, y] = trajPoint(p, s0 + (s1 - s0) * i / steps);
+    d += `${i ? ' L' : 'M'}${x.toFixed(2)} ${y.toFixed(2)}`;
+  }
+  return d;
+}
+
+function trajMark(x, cls, extra = '') {
+  const g = Engine.TRAJ_GROUND_PCT;
+  const at = clamp(Number(x) || 0, 0, 100);
+  return `<line class="traj-mark ${cls}" x1="${at}" y1="${g - 7}" x2="${at}" y2="${g + 5}" ${extra}/>`;
+}
+
+/* The field, ground and launch point. `cropTop` trims the sky off the response
+   view (the guess is only a position along the ground) while keeping the WIDTH,
+   and so the horizontal scale, identical to the stimulus. */
+function trajFieldMarkup(p, { arc = false, guess = null, live = false, cropTop = 0, extraClass = '' } = {}) {
+  const g = Engine.TRAJ_GROUND_PCT;
+  const h = 100 - cropTop;
+  const arcSvg = arc
+    ? `<path class="traj-arc traj-arc--seen" d="${trajPath(p, 0, p.vanish)}" />
+       <path class="traj-arc traj-arc--unseen" d="${trajPath(p, p.vanish, 1)}" />
+       ${trajMark(p.landPct, 'traj-mark--target')}`
+    : '';
+  return `
+    <div class="traj-field ${extraClass}" style="aspect-ratio: 100 / ${h}">
+      <svg class="traj-svg" viewBox="0 ${cropTop} 100 ${h}" aria-hidden="true">
+        <line class="traj-ground" x1="0" y1="${g}" x2="100" y2="${g}" />
+        ${arcSvg}
+        <circle class="traj-launch" cx="${p.launchPct}" cy="${g}" r="1.6" />
+        ${guess != null ? trajMark(guess, 'traj-mark--guess') : ''}
+        ${live ? trajMark(50, 'traj-mark--guess', 'data-live visibility="hidden"') : ''}
+      </svg>
+    </div>`;
+}
+
+/* The ball rides a full-field layer translated by N% of ITSELF — i.e. N% of the
+   field — with keyframes sampled from the parabola (compositor-driven, like
+   Speed's rail). It's removed the instant its visible share of the flight ends. */
+function buildTrajStim(stage, p) {
+  stage.insertAdjacentHTML('beforeend', trajFieldMarkup(p, { extraClass: 'traj-field--stim' }));
+  const field = stage.lastElementChild;
+  const layer = document.createElement('div');
+  layer.className = 'traj-layer';
+  layer.innerHTML = '<span class="traj-ball"></span>';
+  field.appendChild(layer);
+  if (typeof layer.animate !== 'function') { layer.remove(); return; }
+  const frames = [];
+  for (let i = 0; i <= 32; i++) {
+    const [x, y] = trajPoint(p, p.vanish * i / 32);
+    frames.push({ transform: `translate(${x}%, ${y}%)` });
+  }
+  const anim = layer.animate(frames, { duration: p.flightMs * p.vanish, easing: 'linear', fill: 'forwards' });
+  anim.onfinish = () => layer.remove();
+}
+
+function buildTrajMatcher(mount, p) {
+  mount.classList.add('estimate', 'estimate--spatial');
+  mount.innerHTML = `
+    ${trajFieldMarkup(p, { live: true, cropTop: 50, extraClass: 'traj-field--guess' })}
+    <input class="range" type="range" min="0" max="100" step="0.25" value="50" aria-label="Landing point" />`;
+  const input = mount.querySelector('input');
+  const mark = mount.querySelector('[data-live]');
+  const submit = $('respondSubmit');
+  submit.disabled = true;
+  input.addEventListener('input', () => {
+    const x = Number(input.value);
+    mark.setAttribute('x1', x);
+    mark.setAttribute('x2', x);
+    mark.removeAttribute('visibility');
+    submit.disabled = false;
+  });
+  bindScrub(mount.querySelector('.traj-field'), input);
+  return () => Number(input.value);
+}
+
+function playTrajectory(p, respond) {
+  runObserve({
+    readyMs: 1000,
+    showMs: p.flightMs * p.vanish + 450,      // a beat of empty sky after it vanishes
+    buildStimulus: (stage) => buildTrajStim(stage, p),
+    onDone: () => respond({
+      title: 'Where will it land?',
+      sub: 'Tap or drag along the ground to mark the landing spot, then lock it in.',
+      build: (mount) => buildTrajMatcher(mount, p)
+    })
+  });
+}
+
+function trajCompareHTML(p, g) {
+  const has = g != null;
+  const landed = { label: 'Landed at', value: `${round1(p.landPct)}%` };
+  return `
+    ${trajFieldMarkup(p, { arc: true, guess: has ? g : null, extraClass: 'traj-field--result' })}
+    ${has ? valueRow(landed, { label: 'Your mark', value: `${round1(g)}%` }) : valueCard(landed)}`;
+}
+
+function startTrajectory() {
+  startJudgement('trajectory', playTrajectory, (p, g) => judgementResult('trajectory', p, g, trajCompareHTML(p, g)));
+}
+
+
+/* ----- Fraction: place k/n (or n%) along a line, measured from a named end -----
+   Nothing to remember — the test is pure proportional judgement. The guess is
+   always a position measured from the LEFT end (engine's `pct` is too); the
+   prompt's "from the right" is only a change of frame for the player. */
+
+function fracLabel(p) { return Number(p.den) === 100 ? `${p.num}%` : `${p.num}/${p.den}`; }
+function fracFromEnd(p, leftPct) { return p.from === 'right' ? 100 - Number(leftPct) : Number(leftPct); }
+function fracGeom(p) {
+  const L = clamp(Number(p.linePct) || 80, 10, 100);
+  return { L, left: (100 - L) / 2 };
+}
+
+function fracLineMarkup(p, { target = false, guess = null, live = false } = {}) {
+  const { L, left } = fracGeom(p);
+  const at = (v) => (left + L * clamp(Number(v), 0, 100) / 100).toFixed(2);
+  const startRight = p.from === 'right';
+  const far = Number(p.den) === 100 ? '100%' : '1';
+  return `
+    <div class="frac-box">
+      <span class="frac-line" style="left:${left}%;width:${L}%">
+        <span class="frac-end frac-end--left${startRight ? '' : ' is-start'}" data-label="${startRight ? far : '0'}"></span>
+        <span class="frac-end frac-end--right${startRight ? ' is-start' : ''}" data-label="${startRight ? '0' : far}"></span>
+      </span>
+      ${target ? `<span class="frac-mark frac-mark--target" style="left:${at(p.pct)}%"></span>` : ''}
+      ${guess != null ? `<span class="frac-mark frac-mark--guess" style="left:${at(guess)}%"></span>` : ''}
+      ${live ? `<span class="frac-mark frac-mark--guess" data-live hidden></span>` : ''}
+    </div>`;
+}
+
+function buildFracMatcher(mount, p) {
+  const { L, left } = fracGeom(p);
+  mount.classList.add('estimate', 'estimate--spatial');
+  // The slider spans exactly the line, so its thumb sits under the mark.
+  mount.innerHTML = `
+    ${fracLineMarkup(p, { live: true })}
+    <div class="frac-slider">
+      <input class="range" type="range" min="0" max="100" step="0.1" value="50"
+             style="margin-left:${left}%;width:${L}%" aria-label="Position along the line, from the left end" />
+    </div>`;
+  const input = mount.querySelector('input');
+  const mark = mount.querySelector('[data-live]');
+  const submit = $('respondSubmit');
+  submit.disabled = true;
+  input.addEventListener('input', () => {
+    mark.hidden = false;
+    mark.style.left = `${(left + L * Number(input.value) / 100).toFixed(2)}%`;
+    submit.disabled = false;
+  });
+  bindScrub(mount.querySelector('.frac-box'), input, { from: left / 100, to: (left + L) / 100 });
+  return () => Number(input.value);
+}
+
+function fracPrompt(p) { return `Mark ${fracLabel(p)} of the way from the ${p.from === 'right' ? 'right' : 'left'}`; }
+
+function playFraction(p, respond) {
+  respond({
+    title: fracPrompt(p),
+    sub: 'Tap or drag along the line to place your mark — no ruler, just your eye.',
+    build: (mount) => buildFracMatcher(mount, p)
+  });
+}
+
+function fracCompareHTML(p, g) {
+  const has = g != null;
+  const exact = { label: 'Exact', value: `${round1(fracFromEnd(p, p.pct))}%` };
+  return `
+    <p class="judge-prompt">${escapeHtml(fracLabel(p))} from the ${p.from === 'right' ? 'right' : 'left'}</p>
+    <div class="judge-figure">${fracLineMarkup(p, { target: true, guess: has ? g : null })}</div>
+    ${has ? valueRow(exact, { label: 'Your mark', value: `${round1(fracFromEnd(p, g))}%` }) : valueCard(exact)}`;
+}
+
+function startFraction() {
+  startJudgement('fraction', playFraction, (p, g) => judgementResult('fraction', p, g, fracCompareHTML(p, g)));
+}
+
+
+/* ----- Volume: fill a shaped vessel to a share of its VOLUME -----
+   The guess is a fill height; it's scored on the volume that height holds
+   (Engine.vesselVolumePct). The silhouette is drawn from Engine.vesselRadius,
+   so the glass on screen is exactly the one being scored. */
+
+const VOLUME_WORDS = { '1/4': 'a quarter', '1/3': 'a third', '1/2': 'half', '2/3': 'two thirds', '3/4': 'three quarters' };
+const VESSEL_BASE_Y = 92, VESSEL_RIM_Y = 12, VESSEL_HALF_W = 38;   // in the 100×100 viewBox
+let vesselSeq = 0;                                                 // unique clipPath ids
+
+function volumeWords(p) { return VOLUME_WORDS[`${p.num}/${p.den}`] || `${p.num}/${p.den}`; }
+
+function vesselLevelY(heightPct) {
+  return VESSEL_BASE_Y - (VESSEL_BASE_Y - VESSEL_RIM_Y) * clamp(Number(heightPct) || 0, 0, 100) / 100;
+}
+
+/* Two outlines from one profile: a closed one to clip the liquid, and an open
+   one (no rim edge) to draw the glass. */
+function vesselPaths(shape) {
+  const N = 48, left = [], right = [];
+  for (let i = 0; i <= N; i++) {
+    const u = i / N;
+    const w = VESSEL_HALF_W * Engine.vesselRadius(shape, u);
+    const y = vesselLevelY(100 * u).toFixed(2);
+    left.push(`${(50 - w).toFixed(2)} ${y}`);
+    right.push(`${(50 + w).toFixed(2)} ${y}`);
+  }
+  const rimToBaseLeft = left.slice().reverse();
+  return {
+    clip: `M${left.join(' L')} L${right.slice().reverse().join(' L')} Z`,
+    glass: `M${rimToBaseLeft.join(' L')} L${right.join(' L')}`
+  };
+}
+
+function vesselMarkup(shape, { fill = null, line = null, live = false, extraClass = '' } = {}) {
+  const id = `vclip${++vesselSeq}`;
+  const { clip, glass } = vesselPaths(shape);
+  const fy = fill != null ? vesselLevelY(fill).toFixed(2) : VESSEL_BASE_Y;
+  return `
+    <div class="vessel ${extraClass}">
+      <svg viewBox="0 0 100 100" aria-hidden="true">
+        <defs><clipPath id="${id}"><path d="${clip}" /></clipPath></defs>
+        <rect class="vessel-liquid" clip-path="url(#${id})" x="0" width="100" y="${fy}" height="100" ${live ? 'data-live' : ''} />
+        ${line != null ? `<line class="vessel-line" x1="4" x2="96" y1="${vesselLevelY(line).toFixed(2)}" y2="${vesselLevelY(line).toFixed(2)}" />` : ''}
+        <path class="vessel-glass" d="${glass}" />
+      </svg>
+    </div>`;
+}
+
+/* The height that holds `targetPct` of the volume — only for drawing the
+   correct level on the result screen; scoring never needs the inverse. */
+function vesselHeightForVolume(shape, targetPct) {
+  let lo = 0, hi = 100;
+  for (let i = 0; i < 40; i++) {
+    const mid = (lo + hi) / 2;
+    if (Engine.vesselVolumePct(shape, mid) < targetPct) lo = mid; else hi = mid;
+  }
+  return (lo + hi) / 2;
+}
+
+function buildVolumeMatcher(mount, p) {
+  mount.classList.add('estimate', 'estimate--spatial');
+  mount.innerHTML = `
+    ${vesselMarkup(p.shape, { live: true, extraClass: 'vessel--guess' })}
+    <input class="range" type="range" min="0" max="100" step="0.25" value="0" aria-label="Fill level" />`;
+  const input = mount.querySelector('input');
+  const liquid = mount.querySelector('[data-live]');
+  const submit = $('respondSubmit');
+  submit.disabled = true;
+  input.addEventListener('input', () => {
+    liquid.setAttribute('y', vesselLevelY(Number(input.value)).toFixed(2));
+    submit.disabled = false;
+  });
+  const fromF = 1 - VESSEL_BASE_Y / 100, toF = 1 - VESSEL_RIM_Y / 100;
+  bindScrub(mount.querySelector('.vessel'), input, { axis: 'y', from: fromF, to: toF });
+  return () => Number(input.value);
+}
+
+function volumePrompt(p) { return `Fill it to ${volumeWords(p)} of its volume`; }
+
+function playVolume(p, respond) {
+  respond({
+    title: volumePrompt(p),
+    sub: 'Drag the liquid up or down. Careful — the glass isn’t straight, so height isn’t volume.',
+    build: (mount) => buildVolumeMatcher(mount, p)
+  });
+}
+
+function volumeCompareHTML(p, g) {
+  const has = g != null;
+  const right = vesselHeightForVolume(p.shape, p.targetPct);
+  const correct = { label: 'Correct level', value: `${round1(p.targetPct)}%`,
+    media: vesselMarkup(p.shape, { fill: right, extraClass: 'vessel--target' }) };
+  return `
+    <p class="judge-prompt">${escapeHtml(volumeWords(p))} of the volume</p>
+    ${has ? valueRow(correct, { label: 'Your fill', value: `${round1(Engine.vesselVolumePct(p.shape, g))}%`,
+              media: vesselMarkup(p.shape, { fill: g, line: right }) })
+          : valueCard(correct)}`;
+}
+
+function startVolume() {
+  startJudgement('volume', playVolume, (p, g) => judgementResult('volume', p, g, volumeCompareHTML(p, g)));
+}
+
+
+/* ----- Curve: how long is this squiggle, pulled straight? -----
+   Drawn as the same Catmull-Rom → cubic Bézier construction Engine.curveLengthPct
+   measures, in a box exactly as wide as the guess bar — so "95%" means the same
+   distance in the curve and in the bar you stretch to match it. */
+
+function curvePath(points) {
+  const pts = points || [];
+  if (pts.length < 2) return '';
+  const f = (v) => Number(v).toFixed(2);
+  let d = `M${f(pts[0].x)} ${f(pts[0].y)}`;
+  for (let i = 0; i < pts.length - 1; i++) {
+    const p0 = pts[i - 1] || pts[i], p1 = pts[i], p2 = pts[i + 1], p3 = pts[i + 2] || pts[i + 1];
+    d += ` C${f(p1.x + (p2.x - p0.x) / 6)} ${f(p1.y + (p2.y - p0.y) / 6)}` +
+         ` ${f(p2.x - (p3.x - p1.x) / 6)} ${f(p2.y - (p3.y - p1.y) / 6)}` +
+         ` ${f(p2.x)} ${f(p2.y)}`;
+  }
+  return d;
+}
+
+function curveMarkup(points, extraClass = '') {
+  return `
+    <div class="curve-box ${extraClass}">
+      <svg viewBox="0 0 100 ${Engine.CURVE_BOX_H}" aria-hidden="true"><path class="curve-path" d="${curvePath(points)}" /></svg>
+    </div>`;
+}
+
+function playCurve(p, respond) {
+  respond({
+    title: 'How long is the curve, unrolled?',
+    sub: 'Stretch the bar to the length the curve would be if you pulled it straight.',
+    build: (mount) => buildLengthMatcher(mount, curveMarkup(p.points))
+  });
+}
+
+function curveCompareHTML(p, g) {
+  const has = g != null;
+  const actual = { label: 'Unrolled', value: `${round1(p.lengthPct)}%`,
+    media: curveMarkup(p.points, 'curve-box--target') + lineMarkup(p.lengthPct, 'stim-line-box--target') };
+  return has
+    ? valueRow(actual, { label: 'Your bar', value: `${round1(g)}%`,
+        media: curveMarkup(p.points, 'curve-box--ghost') + lineMarkup(g, 'stim-line-box--guess') })
+    : valueCard(actual);
+}
+
+function startCurve() {
+  startJudgement('curve', playCurve, (p, g) => judgementResult('curve', p, g, curveCompareHTML(p, g)));
+}
+
+
+/* ----- Stopwatch: stop a clock that vanishes partway -----
+   The clock is visible for fadeSec, then hidden; the player stops it on
+   targetSec by inner count. The face stops repainting once hidden, so the
+   elapsed time isn't left sitting in the DOM for anyone to read. The guess is
+   taken from performance.now() at the click itself, not from the last frame. */
+
+function buildStopwatch(mount, p) {
+  mount.classList.add('estimate');
+  mount.innerHTML = `
+    <button class="watch" type="button">
+      <span class="watch-time" aria-hidden="true">0.00</span>
+      <span class="watch-hint">Tap to start</span>
+    </button>`;
+  const face = mount.querySelector('.watch');
+  const time = face.querySelector('.watch-time');
+  const hint = face.querySelector('.watch-hint');
+  const submit = $('respondSubmit');
+  submit.disabled = true;
+
+  const fadeMs = Number(p.fadeSec) * 1000;
+  let t0 = null, raf = null;
+  const tick = () => {
+    const ms = performance.now() - t0;
+    if (ms >= fadeMs) {
+      face.classList.add('is-blind');
+      time.textContent = '0.00';
+      hint.textContent = 'Keep counting…';
+      raf = null;
+      return;
+    }
+    time.textContent = (ms / 1000).toFixed(2);
+    raf = requestAnimationFrame(tick);
+  };
+  face.addEventListener('click', () => {
+    if (t0 !== null) return;
+    t0 = performance.now();
+    face.disabled = true;
+    face.classList.add('is-running');
+    hint.textContent = 'Running…';
+    submit.disabled = false;
+    submit.focus();                      // so Space / Enter stops it
+    raf = requestAnimationFrame(tick);
+  });
+  state.motion = { stop() { if (raf) cancelAnimationFrame(raf); raf = null; } };
+  return () => (t0 === null ? null : Math.round((performance.now() - t0) / 10) / 100);
+}
+
+function stopwatchPrompt(p) { return `Stop the clock at ${Number(p.targetSec).toFixed(1)}s`; }
+function stopwatchSub(p) { return `It disappears after ${Number(p.fadeSec).toFixed(1)}s — keep counting in your head.`; }
+
+function playStopwatch(p, respond) {
+  respond({
+    title: stopwatchPrompt(p),
+    sub: stopwatchSub(p),
+    submitLabel: 'Stop',
+    build: (mount) => buildStopwatch(mount, p)
+  });
+}
+
+function stopwatchCompareHTML(p, g) {
+  const target = { label: 'Target', value: `${Number(p.targetSec).toFixed(2)}s` };
+  return g != null
+    ? valueRow(target, { label: 'You stopped at', value: `${Number(g).toFixed(2)}s` })
+    : valueCard(target);
+}
+
+function startStopwatch() {
+  startJudgement('stopwatch', playStopwatch, (p, g) => judgementResult('stopwatch', p, g, stopwatchCompareHTML(p, g)));
+}
+
+/* What a TV spectator shows while the table answers: the CHALLENGE, never the
+   answer. Four of these modes have no flash phase, so without this the TV
+   would show nothing but a lock-in count. Built only from answer-free markup
+   — no target mark, correct level or landing arc, since players can see the
+   TV. (The *CompareHTML builders are NOT safe here: they draw the answer.) */
+function judgementChallengeHTML(key, p) {
+  if (!p) return '';
+  switch (key) {
+    case 'trajectory':
+      return '<p class="judge-prompt">Where will it land?</p>';
+    case 'fraction':
+      return `<p class="judge-prompt">${escapeHtml(fracPrompt(p))}</p><div class="judge-figure">${fracLineMarkup(p)}</div>`;
+    case 'volume':
+      return Engine.VESSEL_SHAPES.includes(p.shape)
+        ? `<p class="judge-prompt">${escapeHtml(volumePrompt(p))}</p>${vesselMarkup(p.shape)}`
+        : '';
+    case 'curve':
+      return Array.isArray(p.points)
+        ? `<p class="judge-prompt">How long is the curve, unrolled?</p><div class="judge-figure">${curveMarkup(p.points)}</div>`
+        : '';
+    case 'stopwatch':
+      return `<p class="judge-prompt">${escapeHtml(stopwatchPrompt(p))} — the clock vanishes after ${Number(p.fadeSec).toFixed(1)}s</p>`;
+    default:
+      return '';
+  }
+}
+
+
 /* ---------- 7. Game registry + home ---------- */
 
 const GAMES = {
@@ -1772,6 +2302,36 @@ const GAMES = {
     desc: 'A dot crosses the frame — match how fast it moved.',
     preview: 'radial-gradient(circle at 76% 50%, #8ab6ff 0 8%, transparent 8.5%), linear-gradient(90deg, transparent 18%, rgba(77,141,255,0.6) 72%) 0 50% / 100% 10% no-repeat, linear-gradient(135deg, #12203f, #0a1426)',
     start: startSpeed
+  },
+  trajectory: {
+    name: 'Trajectory',
+    desc: 'A ball vanishes mid-flight — mark where it lands.',
+    preview: 'radial-gradient(circle at 64% 30%, #ffd23b 0 6%, transparent 6.5%), radial-gradient(ellipse 46% 64% at 50% 86%, transparent 93%, rgba(255,255,255,0.4) 94% 97%, transparent 98%), linear-gradient(180deg, transparent 85%, rgba(255,255,255,0.28) 85% 87%, transparent 87%), linear-gradient(135deg, #0f3b52, #08202e)',
+    start: startTrajectory
+  },
+  fraction: {
+    name: 'Fraction',
+    desc: 'Mark 3/8 of a line — by eye, no ruler.',
+    preview: 'linear-gradient(90deg, transparent 36%, #ff5b3a 36% 38.5%, transparent 38.5%) 0 50% / 100% 34% no-repeat, linear-gradient(rgba(255,255,255,0.55), rgba(255,255,255,0.55)) 50% 50% / 80% 5% no-repeat, linear-gradient(135deg, #3d1f12, #22110a)',
+    start: startFraction
+  },
+  volume: {
+    name: 'Volume',
+    desc: 'Fill an odd-shaped glass to half its volume.',
+    preview: 'linear-gradient(180deg, transparent 58%, #3bd1ff 58%) 50% 40% / 34% 66% no-repeat, linear-gradient(135deg, #0d2f45, #071a27)',
+    start: startVolume
+  },
+  curve: {
+    name: 'Curve',
+    desc: 'How long is a squiggle, pulled straight?',
+    preview: 'radial-gradient(ellipse 22% 26% at 34% 48%, transparent 66%, #b25cff 68% 84%, transparent 86%), radial-gradient(ellipse 22% 26% at 64% 52%, transparent 66%, #b25cff 68% 84%, transparent 86%), linear-gradient(135deg, #24123f, #140a24)',
+    start: startCurve
+  },
+  stopwatch: {
+    name: 'Stopwatch',
+    desc: 'The clock vanishes — stop it dead on time.',
+    preview: 'radial-gradient(circle at 50% 50%, #0b2a24 0 24%, transparent 24.5%), conic-gradient(from 0deg at 50% 50%, #4dd0a8 0 30%, #14413a 30% 100%)',
+    start: startStopwatch
   },
   pitch: {
     name: 'Pitch',
@@ -1842,6 +2402,7 @@ function renderModeCards() {
 
    Wire protocol (JSON over the DataConnection):
      client → host : join{name,clientId}, submit{roundNo,score,guessValue}
+                     (the host re-scores from guessValue; `score` is ignored)
      host → client : welcome{playerId,code,hostName}, lobby{code,players,phase},
                       round{roundNo,gameKey,spaceKey,params,limitMs},
                       waiting{roundNo,players}, reveal{...results},
@@ -1861,6 +2422,8 @@ const MP_ROUND_TIMEOUT_MS = 60000;
 const MP_REJOIN_GRACE_MS = 20000;
 /* Passive TV viewers per room (mirrors server/rooms.js MAX_SPECTATORS). */
 const MP_MAX_SPECTATORS = 8;
+/* Rounds that hide the ticking countdown pill: it would leak the duration. */
+const MP_SILENT_CLOCK_MODES = new Set(['time', 'stopwatch']);
 
 const mp = {
   active: false,
@@ -2273,27 +2836,15 @@ function mpGenerateParams(gameKey, spaceKey) {
       };
     case 'speed':
       return randomSpeedParams();
+    case 'trajectory':
+    case 'fraction':
+    case 'volume':
+    case 'curve':
+    case 'stopwatch':
+      return Engine.generateParams(gameKey);   // judgement modes: engine only, no copy here
     default:
       return {};
   }
-}
-
-/* Coerce a client-supplied guess into the shape each mode's reveal expects.
-   Returns null (rendered as "—") if it's malformed, so a bad peer can't
-   inject #NaNNaNNaN / NaN into the leaderboard. */
-function mpCleanGuess(gameKey, guessValue) {
-  if (gameKey === 'colour') {
-    if (!guessValue || typeof guessValue !== 'object') return null;
-    const chan = (v) => {
-      const n = Math.round(Number(v));
-      return Number.isFinite(n) ? Math.max(0, Math.min(255, n)) : null;
-    };
-    const r = chan(guessValue.r), g = chan(guessValue.g), b = chan(guessValue.b);
-    if (r === null || g === null || b === null) return null;
-    return { r, g, b };
-  }
-  const n = Number(guessValue);
-  return Number.isFinite(n) ? n : null;
 }
 
 /* ----- HOST ----- */
@@ -2358,7 +2909,7 @@ function hostOnData(connId, msg) {
     if (!mp.roundParticipants.has(connId)) return;   // mid-round joiner isn't in this round
     const player = mp.players.get(connId);
     if (!player || player.submitted) return;
-    hostRecordSubmit(connId, msg.score, mpCleanGuess(mp.gameKey, msg.guessValue));
+    hostRecordSubmit(connId, msg.guessValue);   // msg.score is deliberately ignored
     hostBroadcastWaiting();
     hostMaybeReveal();
   }
@@ -2480,12 +3031,18 @@ function hostOnDisconnect(connId) {
   if (mp.phase === 'round') { hostBroadcastWaiting(); hostMaybeReveal(); }
 }
 
-function hostRecordSubmit(id, score, guessValue) {
+/* Record a guess and SCORE IT HERE, from this round's own params — exactly as
+   the server does (rooms.js submit). A peer's claimed `score` is never read, so
+   a tampered client can't post a 100. Engine.scoreGuess covers every mode and
+   judges Time against the planned showMs, just as each peer's own screen does. */
+function hostRecordSubmit(id, guessValue) {
   const pl = mp.players.get(id);
   if (!pl || pl.submitted) return;
+  const clean = Engine.cleanGuess(mp.gameKey, guessValue);
+  const scored = Engine.scoreGuess(mp.gameKey, mp.params, clean);
   pl.submitted = true;
-  pl.roundScore = clampScore(score);
-  pl.guessValue = guessValue;
+  pl.roundScore = scored ? Engine.clampScore(scored.score) : 0;
+  pl.guessValue = clean;
 }
 
 function hostMaybeReveal() {
@@ -3107,7 +3664,8 @@ function tvShowGuessing() {
   const game = GAMES[mp.gameKey];
   $('mpRevealTitle').textContent = `Round ${mp.roundNo}${game ? ' · ' + game.name : ''}`;
   $('mpRevealSub').textContent = total ? `${locked} of ${total} locked in…` : 'Players are locking in their guesses…';
-  $('mpRevealCompare').innerHTML = '';
+  // Rebuilt on every `waiting` update; empty for the ten flash-and-recall modes.
+  $('mpRevealCompare').innerHTML = judgementChallengeHTML(mp.gameKey, mp.params);
   mpRenderWaitingBoard(roster);
   $('mpRevealActions').innerHTML = '';         // a spectator has no controls
   showScreen('mp-reveal');
@@ -3155,15 +3713,17 @@ function mpPlayRound(round) {
     colour: mpPlayColour, time: mpPlayTime, count: mpPlayCount,
     angle: mpPlayAngle, pitch: mpPlayPitch, tempo: mpPlayTempo,
     length: mpPlayLength, area: mpPlayArea,
-    proportion: mpPlayProportion, speed: mpPlaySpeed
+    proportion: mpPlayProportion, speed: mpPlaySpeed,
+    trajectory: mpPlayTrajectory, fraction: mpPlayFraction, volume: mpPlayVolume,
+    curve: mpPlayCurve, stopwatch: mpPlayStopwatch
   }[round.gameKey];
   if (play) play(mp.params);
-  // The Time round is a duration-estimation game — a visible ticking countdown
-  // would hand players the very thing they're judging, so it runs without the
-  // on-screen round clock. The host still arms a *silent* auto-reveal (no pill,
-  // no ticking) so one AFK player can't stall the table forever; "Reveal now"
-  // also still works.
-  if (round.gameKey !== 'time') {
+  // Time and Stopwatch are timing games — a visible ticking countdown would hand
+  // players the very thing they're judging (or counting), so they run without
+  // the on-screen round clock. The host still arms a *silent* auto-reveal (no
+  // pill, no ticking) so one AFK player can't stall the table forever; "Reveal
+  // now" also still works.
+  if (!MP_SILENT_CLOCK_MODES.has(round.gameKey)) {
     mpStartRoundClock(round.limitMs);
   } else if (mp.mode === 'p2p' && mp.role === 'host') {
     // Only the P2P host arms this locally. In server mode the server owns the
@@ -3179,10 +3739,10 @@ function mpPlayRound(round) {
    passive "players are guessing" board. This is the single choke point every
    mpPlay* funnels through, so branching here keeps the memory test intact (the
    stimulus still vanished after its observe window) for the one code path. */
-function mpRespond({ title, sub, build, scoreGuess }) {
+function mpRespond({ title, sub, build, scoreGuess, submitLabel }) {
   if (mp.spectator) { tvShowGuessing(); return; }
   runRespond({
-    title, sub, build,
+    title, sub, build, submitLabel,
     onSubmit: (guess) => {
       const { score, guessValue } = scoreGuess(guess);
       mpSubmit(score, guessValue);
@@ -3414,6 +3974,17 @@ function mpPlaySpeed(p) {
   });
 }
 
+/* Judgement modes: the same playX the single-player flow runs, scored through
+   Engine.scoreGuess — the exact call the server re-scores with. */
+function mpJudgementRespond(key, p) {
+  return mpRespondWith((g) => { const r = Engine.scoreGuess(key, p, g); return r ? r.score : 0; });
+}
+function mpPlayTrajectory(p) { playTrajectory(p, mpJudgementRespond('trajectory', p)); }
+function mpPlayFraction(p)   { playFraction(p, mpJudgementRespond('fraction', p)); }
+function mpPlayVolume(p)     { playVolume(p, mpJudgementRespond('volume', p)); }
+function mpPlayCurve(p)      { playCurve(p, mpJudgementRespond('curve', p)); }
+function mpPlayStopwatch(p)  { playStopwatch(p, mpJudgementRespond('stopwatch', p)); }
+
 /* ----- submit / waiting / reveal ----- */
 
 function mpSubmit(score, guessValue) {
@@ -3422,13 +3993,14 @@ function mpSubmit(score, guessValue) {
   if (state.sound) { state.sound.stop(); state.sound = null; }
   if (state.motion) { state.motion.stop(); state.motion = null; }
   if (mp.mode === 'p2p' && mp.role === 'host') {
-    hostRecordSubmit('host', score, guessValue);
+    hostRecordSubmit('host', guessValue);
     hostBroadcastWaiting();
     hostMaybeReveal();
     if (mp.phase === 'round') mpShowWaiting();   // reveal may already have fired
   } else {
-    // The server recomputes the score from the round params and ignores our
-    // claimed `score`; the P2P host still reads it. Send both — harmless either way.
+    // Both the server and the P2P host recompute the score from the round
+    // params and ignore our claimed `score`. It's still sent so a host running
+    // an older cached copy of the page keeps working.
     mp.net.send({ t: 'submit', roundNo: mp.roundNo, score: clampScore(score), guessValue });
     mpShowWaiting();
   }
@@ -3577,6 +4149,13 @@ function mpCompareHTML(payload) {
                      media: speedCardMedia(g) })
                  : valueCard(actual);
     }
+    // Judgement modes: the single-player result builders already take a
+    // possibly-null guess, so the reveal is the result screen verbatim.
+    case 'trajectory': return trajCompareHTML(p, has ? g : null);
+    case 'fraction':   return fracCompareHTML(p, has ? g : null);
+    case 'volume':     return volumeCompareHTML(p, has ? g : null);
+    case 'curve':      return curveCompareHTML(p, has ? g : null);
+    case 'stopwatch':  return stopwatchCompareHTML(p, has ? g : null);
     default:
       return '';
   }
@@ -3597,6 +4176,16 @@ function mpAnswerLabel(guessValue) {
     case 'area':
     case 'proportion': txt = `${round1(guessValue)}%`; break;
     case 'speed':  txt = `${round1(guessValue)} %/s`; break;
+    case 'trajectory':
+    case 'curve':  txt = `${round1(guessValue)}%`; break;
+    case 'fraction': txt = `${round1(fracFromEnd(mp.params || {}, guessValue))}%`; break;
+    case 'volume': {
+      const p = mp.params || {};
+      if (!Engine.VESSEL_SHAPES.includes(p.shape)) return '';
+      txt = `${round1(Engine.vesselVolumePct(p.shape, Number(guessValue)))}% vol`;
+      break;
+    }
+    case 'stopwatch': txt = `${Number(guessValue).toFixed(2)}s`; break;
     default: return '';
   }
   return ` <span class="mp-answer">${escapeHtml(txt)}</span>`;
@@ -3659,6 +4248,14 @@ function mpErrorLabel(guessValue) {
       txt = `off by ${round1(scoreSpeed(p.speedPct, Number(guessValue)).delta)} %/s`;
       break;
     }
+    case 'trajectory':
+    case 'fraction':
+    case 'volume':
+    case 'curve':
+    case 'stopwatch':
+      txt = judgementDetail(mp.gameKey, p, Number(guessValue));
+      if (!txt) return '';
+      break;
     default: return '';
   }
   return ` <span class="mp-guess-error">${escapeHtml(txt)}</span>`;

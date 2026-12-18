@@ -19,6 +19,7 @@ on:
     paths:
       - 'server/**'
       - 'engine.js'                    # shared engine — bundled via require('../engine.js')
+      - 'scripts/test-server.js'       # the gate the build runs first
       - '.github/workflows/server.yml' # rebuild when the pipeline itself changes
   workflow_dispatch: {}                # manual run (first deploy / re-trigger)
 
@@ -28,7 +29,24 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  # The Pi auto-pulls :latest, so nothing is published unless the harness
+  # passes first (it exits non-zero on any failed assertion). Needs no install.
+  test:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20      # server/package.json engines: >=20
+      - name: Run tests
+        run: node scripts/test-server.js
+
   build-and-push:
+    needs: test
     runs-on: ubuntu-latest
     permissions:
       contents: read     # actions/checkout

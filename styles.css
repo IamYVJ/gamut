@@ -567,6 +567,215 @@ main {
 .stim-shape-box--target .stim-shape,
 .stim-bars--target .stim-bar--part { background: var(--muted); }
 
+/* ---------- Judgement stimuli (Trajectory / Fraction / Volume / Curve / Stopwatch) ----------
+   Same rules as the spatial block above: geometry in %-of-the-field, the field
+   resolved by `min(100%, var(--stim-field))`, and on result screens the TRUE
+   value muted with the player's guess in the accent. SVG strokes use
+   `non-scaling-stroke` so a line reads the same weight on a phone and a TV. */
+.traj-field,
+.frac-box,
+.frac-slider,
+.curve-box {
+  width: min(100%, var(--stim-field));
+}
+
+/* Trajectory: a framed field with a ground line. The ball rides a full-field
+   layer translated by % of itself (see buildTrajStim). */
+.traj-field {
+  position: relative;
+  border-radius: var(--radius);
+  background: var(--surface);
+  overflow: hidden;
+}
+.traj-field::before {
+  content: '';
+  position: absolute;
+  inset: 0;
+  border: 2px solid var(--muted);
+  border-radius: inherit;
+  opacity: 0.3;
+  pointer-events: none;
+}
+.traj-field--guess { cursor: crosshair; }
+.traj-field--result { width: min(100%, 420px); margin: 0 auto 18px; }
+.traj-svg {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+}
+.traj-ground {
+  stroke: var(--muted);
+  stroke-width: 2;
+  opacity: 0.7;
+  vector-effect: non-scaling-stroke;
+}
+.traj-launch { fill: var(--muted); }
+.traj-arc {
+  fill: none;
+  stroke: var(--muted);
+  stroke-width: 2.5;
+  stroke-linecap: round;
+  vector-effect: non-scaling-stroke;
+}
+.traj-arc--unseen { stroke-dasharray: 3 5; opacity: 0.6; }
+.traj-mark {
+  stroke-width: 4;
+  stroke-linecap: round;
+  vector-effect: non-scaling-stroke;
+}
+.traj-mark--target { stroke: var(--muted); }
+.traj-mark--guess { stroke: var(--accent); }
+.traj-layer {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  will-change: transform;
+}
+.traj-ball {
+  position: absolute;
+  left: 0;
+  top: 0;
+  width: 18px;
+  height: 18px;
+  margin: -9px 0 0 -9px;          /* centre the ball on the layer's origin */
+  border-radius: 50%;
+  background: var(--accent);
+  box-shadow: var(--shadow-sm);
+}
+
+/* Fraction: a bare line whose START end is solid and labelled "0" — the prompt
+   names which end to measure from, so that end must be unmistakable. */
+.frac-box {
+  position: relative;
+  height: 104px;
+  cursor: pointer;
+}
+.frac-line {
+  position: absolute;
+  top: 50%;
+  height: 6px;
+  margin-top: -3px;
+  border-radius: 3px;
+  background: var(--muted);
+}
+.frac-end {
+  position: absolute;
+  top: 50%;
+  width: 4px;
+  height: 30px;
+  margin-top: -15px;
+  border-radius: 2px;
+  background: var(--muted);
+}
+.frac-end--left { left: -2px; }
+.frac-end--right { right: -2px; }
+.frac-end::after {
+  content: attr(data-label);
+  position: absolute;
+  top: 36px;
+  left: 50%;
+  transform: translateX(-50%);
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--muted);
+  white-space: nowrap;
+}
+.frac-end.is-start { background: var(--text); }
+.frac-end.is-start::after { color: var(--text); }
+.frac-mark {
+  position: absolute;
+  top: 50%;
+  width: 4px;
+  height: 46px;
+  margin: -23px 0 0 -2px;
+  border-radius: 2px;
+}
+.frac-mark--guess { background: var(--accent); }
+.frac-mark--target { background: var(--text); opacity: 0.55; }
+.frac-slider .range { display: block; }   /* its inline width spans the line exactly */
+
+/* Volume: a glass drawn from Engine.vesselRadius, liquid clipped to it. */
+.vessel {
+  width: min(100%, calc(var(--stim-field) * 0.62));
+  aspect-ratio: 1;
+  margin: 0 auto;
+}
+.vessel--guess { cursor: ns-resize; }
+.vessel svg { display: block; width: 100%; height: 100%; }
+.vessel-glass {
+  fill: none;
+  stroke: var(--text);
+  stroke-width: 2.5;
+  stroke-linejoin: round;
+  stroke-linecap: round;
+  vector-effect: non-scaling-stroke;
+}
+.vessel-liquid { fill: #3bb0ff; opacity: 0.8; }
+.vessel--target .vessel-liquid { fill: var(--muted); opacity: 0.55; }
+.vessel-line {
+  stroke: var(--text);
+  stroke-width: 1.5;
+  stroke-dasharray: 4 4;
+  opacity: 0.6;
+  vector-effect: non-scaling-stroke;
+}
+.value-card .vessel { width: min(100%, 200px); }
+
+/* Curve: drawn in a box exactly as wide as the Length bar under it. */
+.curve-box svg { display: block; width: 100%; height: auto; overflow: visible; }
+.curve-path {
+  fill: none;
+  stroke: var(--accent);
+  stroke-width: 6;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  vector-effect: non-scaling-stroke;
+}
+.curve-box--target .curve-path { stroke: var(--muted); }
+.curve-box--ghost .curve-path { stroke: var(--muted); opacity: 0.35; }
+.value-card .curve-path { stroke-width: 4; }
+
+/* Stopwatch: the face is also the Start button. Once it goes blind the digits
+   fade out (and stop repainting — see buildStopwatch). */
+.watch {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+  min-width: min(100%, 300px);
+  padding: 30px 44px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--surface);
+  color: var(--text);
+  font: inherit;
+  cursor: pointer;
+  box-shadow: var(--shadow-sm);
+}
+.watch:disabled { cursor: default; color: var(--text); }
+.watch:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
+.watch-time {
+  font-size: clamp(56px, 12vw, 96px);
+  font-weight: 700;
+  letter-spacing: -0.03em;
+  line-height: 1;
+  font-variant-numeric: tabular-nums;
+  transition: opacity 160ms var(--ease);
+}
+.watch.is-running .watch-time { color: var(--accent); }
+.watch.is-blind .watch-time { opacity: 0; }
+.watch-hint { font-size: 14px; color: var(--muted); }
+
+/* The prompt restated over a judgement result ("3/8 from the right"). */
+.judge-prompt {
+  margin: 0 0 14px;
+  text-align: center;
+  font-weight: 600;
+  color: var(--muted);
+}
+.judge-figure { display: flex; justify-content: center; margin-bottom: 16px; }
+
 .countdown {
   position: absolute;
   top: 24px;

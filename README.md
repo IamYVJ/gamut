@@ -14,6 +14,17 @@ The name *Gamut* refers to the full range you're testing yourself against: the f
 - **Angle** — a needle points somewhere for a moment; reproduce the angle on a dial.
 - **Pitch** — a pure tone plays for a couple of seconds; retune a slider (with live playback) to match the frequency by ear.
 - **Tempo** — a metronome beat plays at a random BPM; match it with a slider that drives a live metronome preview.
+- **Length / Area / Proportion / Speed** — a line, a shape, a pair of bars or a moving dot flashes; reproduce its length, coverage, ratio or speed.
+
+### Judgement modes
+
+Five tests of perceptual *judgement* rather than pure recall:
+
+- **Trajectory** — a ball is launched in an arc and vanishes partway through its flight; mark where on the ground it lands.
+- **Fraction** — mark *3/8 of the way from the right* (or *37% from the left*) on a bare line, by eye.
+- **Volume** — fill an oddly shaped glass (cone, flask, bowl, hourglass) to half, a third, three quarters… of its *volume* — not its height.
+- **Curve** — a squiggle is drawn; stretch a straight bar to the length it would be pulled straight.
+- **Stopwatch** — a clock counts up, then vanishes; stop it dead on the target time by counting in your head.
 
 ## Colour palettes
 
@@ -42,6 +53,8 @@ Scoring per mode:
 - **Angle** — circular difference in degrees (0° off = 100, 90° off = 0).
 - **Pitch** — pitch error in cents: `max(0, round(100 - |cents| / 6))` (a half-octave off = 0).
 - **Tempo** — relative BPM error: `max(0, round(100 - 140 * (Δbpm / actual)))`.
+- **Trajectory / Fraction / Volume** — *absolute* error, since the answer is a position: `100 - 4·Δ` (% of the field), `100 - 5·Δ` (% of the line), `100 - 4·Δ` (percentage points of volume).
+- **Curve / Stopwatch** — relative error: `100 - 150·(Δ / actual)` and `100 - 300·(Δs / target)`.
 
 ## Architecture
 
@@ -54,13 +67,19 @@ A small shared engine (`runObserve` → `runRespond` → `showResult`) drives ev
 
 The audio modes (Pitch / Tempo) run their own listening phase in place of `runObserve` and share a tiny Web Audio layer (`playTone`, `createTunableTone`, `createMetronome`) built on a single `AudioContext` that's created inside the mode-card click so it satisfies browser autoplay rules.
 
-Scoring lives in six pure functions (`scoreColour`, `scoreTime`, …) with no DOM work, so the single-player result screens and the multiplayer engine share one source of truth. Multiplayer (`net.js` + section 8 of `script.js`) reuses the same observe/respond builders: the host generates one set of stimulus *parameters*, ships them to every peer, and each peer replays them locally through the ordinary engine before reporting its score back.
+The five judgement modes call `engine.js` (`window.Engine`) directly for their params, scoring and geometry — the same DOM-free module the optional game server uses — so they have one copy of their maths, shared with the server.
+
+Scoring lives in pure functions (`scoreColour`, `scoreTime`, …) with no DOM work, so the single-player result screens and the multiplayer engine share one source of truth. Multiplayer (`net.js` + section 8 of `script.js`) reuses the same observe/respond builders: the host generates one set of stimulus *parameters*, ships them to every peer, and each peer replays them locally through the ordinary engine before reporting its score back.
 
 ## Files
 
 ```
-index.html   markup + screen sections (home, palettes, observe, respond, result, multiplayer)
-styles.css   tokens, light/dark theme, responsive layout
-net.js       WebRTC peer-to-peer transport (PeerJS host/join, room codes)
-script.js    color math, scorers, game engine, mode definitions, game flow, multiplayer engine
+index.html             markup + screen sections (home, palettes, observe, respond, result, multiplayer)
+styles.css             tokens, light/dark theme, responsive layout
+config.js              optional game-server endpoints (blank → pure peer-to-peer)
+engine.js              pure, DOM-free params + scoring, shared by the browser and the server
+net.js                 WebRTC peer-to-peer transport + optional WebSocket server transport
+script.js              color math, scorers, game engine, mode definitions, game flow, multiplayer engine
+server/                optional authoritative WebSocket server (Node + ws, Docker)
+scripts/test-server.js headless tests for the server and engine (`cd server && npm test`)
 ```

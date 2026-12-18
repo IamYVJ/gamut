@@ -553,17 +553,37 @@ function testSpectatorKeepsRoomAlive() {
    15. The spatial modes play end-to-end and are re-scored server-side
    ============================================================ */
 function testSpatialModes() {
-  section('15. Spatial modes (length / area / proportion / speed) round-trip');
+  section('15. Spatial + judgement modes round-trip (server re-scores every one)');
+  // Volume's guess is a fill HEIGHT but it's scored on VOLUME, so its exact
+  // answer has to be found by inverting the vessel curve.
+  function heightForVolume(shape, targetPct) {
+    var lo = 0, hi = 100;
+    for (var k = 0; k < 60; k++) {
+      var mid = (lo + hi) / 2;
+      if (Engine.vesselVolumePct(shape, mid) < targetPct) lo = mid; else hi = mid;
+    }
+    return (lo + hi) / 2;
+  }
   // The target lives under a different key per mode; everything else is shared.
+  // exact() is a guess that must score 100; off() one that must not.
+  var twice = function (v) { return v * 2; };
   var modes = [
     { key: 'length',     target: 'pct' },
     { key: 'area',       target: 'areaPct' },
     { key: 'proportion', target: 'pct' },
-    { key: 'speed',      target: 'speedPct' }
+    { key: 'speed',      target: 'speedPct' },
+    { key: 'trajectory', target: 'landPct',   off: function (v) { return v > 50 ? v - 20 : v + 20; } },
+    { key: 'fraction',   target: 'pct',       off: function (v) { return v > 50 ? v - 15 : v + 15; } },
+    { key: 'volume',     target: 'targetPct',
+      exact: function (p) { return heightForVolume(p.shape, p.targetPct); },
+      off: function () { return 100; } },
+    { key: 'curve',      target: 'lengthPct' },
+    { key: 'stopwatch',  target: 'targetSec' }
   ];
 
   for (var i = 0; i < modes.length; i++) {
     var key = modes[i].key, targetKey = modes[i].target;
+    var offFn = modes[i].off || twice;
     ok(Engine.GAME_KEYS.indexOf(key) !== -1, key + ': is an accepted game key');
 
     var rig = makeRig();
@@ -579,10 +599,11 @@ function testSpatialModes() {
     eq(JSON.stringify(roundParams(guest)), JSON.stringify(p),
        key + ': host and guest are sent identical params');
 
-    var actual = p[targetKey];
-    // Host nails it but under-claims; guest is 2x off but claims a perfect 100.
+    var actual = modes[i].exact ? modes[i].exact(p) : p[targetKey];
+    var offGuess = offFn(p[targetKey]);
+    // Host nails it but under-claims; guest is way off but claims a perfect 100.
     host.send({ t: 'submit', roundNo: 1, guessValue: actual, score: 3 });
-    guest.send({ t: 'submit', roundNo: 1, guessValue: actual * 2, score: 100 });
+    guest.send({ t: 'submit', roundNo: 1, guessValue: offGuess, score: 100 });
 
     var reveal = host.last('reveal');
     ok(!!reveal, key + ': reveal broadcast once all submit');
@@ -590,7 +611,7 @@ function testSpatialModes() {
     var gRow = reveal && rowOf(reveal.results, guest.pid);
     eq(hRow && hRow.roundScore, 100, key + ': an exact guess scores 100 despite claiming 3');
     ok(gRow && gRow.roundScore !== 100, key + ': spoofed score:100 was IGNORED');
-    eq(gRow && gRow.roundScore, Engine.clampScore(Engine.scoreGuess(key, p, actual * 2).score),
+    eq(gRow && gRow.roundScore, Engine.clampScore(Engine.scoreGuess(key, p, offGuess).score),
        key + ': the off guess got the engine-recomputed value');
   }
 
@@ -625,6 +646,44 @@ function testSpatialModes() {
      'speed: the full speed range is reachable, not just the middle');
   ok(maxMs - minMs > (Engine.SPEED_MAX_TRAVEL_MS - Engine.SPEED_MIN_TRAVEL_MS) * 0.9,
      'speed: travel time also varies widely, so it is not a proxy for speed');
+
+  /* Judgement-mode generators: every target must be on screen and answerable
+     with the guess control, or a round is unwinnable. */
+  var badLand = 0, badApex = 0, badFrac = 0, badVol = 0, badCurve = 0, badKnot = 0, badWatch = 0;
+  for (var g = 0; g < 4000; g++) {
+    var tr = Engine.generateParams('trajectory');
+    if (tr.landPct < 2 || tr.landPct > 98 || Math.abs(tr.landPct - tr.launchPct) < 39) badLand++;
+    if (Engine.TRAJ_GROUND_PCT - tr.apexPct < 5) badApex++;
+    var fr = Engine.generateParams('fraction');
+    if (!(fr.pct > 0 && fr.pct < 100) || (fr.from !== 'left' && fr.from !== 'right')) badFrac++;
+    var vo = Engine.generateParams('volume');
+    if (Engine.VESSEL_SHAPES.indexOf(vo.shape) === -1 || !(vo.targetPct > 0 && vo.targetPct < 100)) badVol++;
+    var cu = Engine.generateParams('curve');
+    if (cu.lengthPct < Engine.CURVE_MIN_PCT - 0.5 || cu.lengthPct > Engine.CURVE_MAX_PCT + 0.5) badCurve++;
+    for (var q = 0; q < cu.points.length; q++) {
+      var kp = cu.points[q];
+      if (kp.x < 0 || kp.x > 100 || kp.y < 0 || kp.y > Engine.CURVE_BOX_H) badKnot++;
+    }
+    var sw = Engine.generateParams('stopwatch');
+    if (sw.targetSec < Engine.STOPWATCH_MIN_SEC || sw.targetSec > Engine.STOPWATCH_MAX_SEC ||
+        !(sw.fadeSec > 0 && sw.fadeSec < sw.targetSec)) badWatch++;
+  }
+  eq(badLand, 0, 'trajectory: landing is on screen and a real throw away');
+  eq(badApex, 0, 'trajectory: apex stays below the top of the field');
+  eq(badFrac, 0, 'fraction: answer lies strictly inside the line');
+  eq(badVol, 0, 'volume: known vessel and a target strictly between empty and full');
+  eq(badCurve, 0, 'curve: unrolled length stays inside the guess bar range');
+  eq(badKnot, 0, 'curve: every knot is inside the drawing box');
+  eq(badWatch, 0, 'stopwatch: target in range and the clock fades before it');
+
+  // Volume vs height must actually differ, or the mode is a height-matching test.
+  var shapes = Engine.VESSEL_SHAPES, gaps = 0;
+  for (var v = 0; v < shapes.length; v++) {
+    eq(Math.round(Engine.vesselVolumePct(shapes[v], 100)), 100, shapes[v] + ': a full vessel is 100% volume');
+    eq(Engine.vesselVolumePct(shapes[v], 0), 0, shapes[v] + ': an empty vessel is 0% volume');
+    if (Math.abs(Engine.vesselVolumePct(shapes[v], 50) - 50) > 5) gaps++;
+  }
+  eq(gaps, shapes.length, 'volume: no vessel holds ~half its volume at half its height');
 }
 
 /* ============================================================
@@ -701,6 +760,56 @@ function testFormulaParity() {
     ok(!mismatch, name + ': identical in both files' + (mismatch ? ' — DRIFT: ' + mismatch : ''));
   }
 
+  /* The P2P host is the other authority: it must re-score from the round params
+     exactly like the server, never trusting a peer's claimed score. Run the real
+     hostRecordSubmit from script.js against a stub `mp` and the real Engine. */
+  var hrsSrc = extractFn(scriptSrc, 'hostRecordSubmit');
+  ok(!!hrsSrc, 'hostRecordSubmit: found in script.js');
+  if (hrsSrc) {
+    var stubMp = { gameKey: null, params: null, players: new Map() };
+    var hostRecordSubmit = new Function('mp', 'Engine', 'return (' + hrsSrc + ');')(stubMp, Engine);
+    eq(hostRecordSubmit.length, 2, 'hostRecordSubmit(id, guessValue): takes no score argument');
+    var seat = function (id) {
+      stubMp.players.set(id, { id: id, submitted: false, roundScore: null, guessValue: null });
+      return stubMp.players.get(id);
+    };
+    var hrsModes = ['time', 'count', 'angle', 'pitch', 'tempo', 'length', 'area', 'proportion',
+                    'speed', 'trajectory', 'fraction', 'volume', 'curve', 'stopwatch', 'colour'];
+    var hrsBad = [];
+    for (var hm = 0; hm < hrsModes.length; hm++) {
+      var hk = hrsModes[hm];
+      stubMp.gameKey = hk;
+      stubMp.params = Engine.generateParams(hk, 'rgb');
+      var offG = hk === 'colour' ? { r: 0, g: 0, b: 0 } : 1e6;
+      var cheat = seat(hk + '-cheat');
+      hostRecordSubmit(cheat.id, offG, 100);                 // a stray 3rd "score" arg is ignored
+      var want = Engine.clampScore((Engine.scoreGuess(hk, stubMp.params, Engine.cleanGuess(hk, offG)) || { score: 0 }).score);
+      if (cheat.roundScore !== want || !cheat.submitted) hrsBad.push(hk + ' got ' + cheat.roundScore + ' want ' + want);
+      var junk = seat(hk + '-junk');
+      hostRecordSubmit(junk.id, hk === 'colour' ? 'nope' : 'NaN');
+      if (junk.roundScore !== 0 || junk.guessValue !== null) hrsBad.push(hk + ' junk → ' + fmt(junk));
+    }
+    eq(hrsBad.join('; '), '', 'P2P host re-scores every mode from params (claimed score and junk ignored)');
+    // An exact guess must still score 100 — honest players lose nothing.
+    stubMp.gameKey = 'time'; stubMp.params = { showMs: 4200, hue: 10 };
+    var honest = seat('honest');
+    hostRecordSubmit('honest', 4.2);
+    eq(honest.roundScore, 100, 'P2P host: an exact Time guess scores 100 against the planned showMs');
+  }
+
+  /* The five judgement modes have NO copies in script.js: the browser calls
+     Engine.* directly. That only holds if index.html actually loads engine.js,
+     and before script.js — and if script.js hasn't grown a private copy that
+     could drift. */
+  var html = fs.readFileSync(path.join(__dirname, '..', 'index.html'), 'utf8');
+  var engAt = html.indexOf('src="engine.js"'), scrAt = html.indexOf('src="script.js"');
+  ok(engAt !== -1 && scrAt !== -1 && engAt < scrAt, 'index.html loads engine.js before script.js');
+  var privateCopies = ['scoreTrajectory', 'scoreFraction', 'scoreVolume', 'scoreCurve', 'scoreStopwatch',
+                       'vesselRadius', 'vesselVolumePct', 'curveLengthPct'].filter(function (fnName) {
+    return extractFn(scriptSrc, fnName) !== null;
+  });
+  eq(privateCopies.join(','), '', 'judgement-mode math lives only in engine.js (no script.js copies)');
+
   /* The other half of the drift risk: a mode the engine knows about but the home
      screen never offers (or vice versa). GAMES drives both the mode grid and the
      multiplayer picker, so its keys must be exactly GAME_KEYS. */
@@ -712,7 +821,7 @@ function testFormulaParity() {
   }
   eq(regKeys.length, Engine.GAME_KEYS.length,
      'every Engine.GAME_KEYS mode has a GAMES entry in script.js');
-  eq(Engine.GAME_KEYS.length, 10, 'GAME_KEYS covers all ten modes');
+  eq(Engine.GAME_KEYS.length, 15, 'GAME_KEYS covers all fifteen modes');
 }
 
 /* ---------- run all ---------- */

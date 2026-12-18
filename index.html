@@ -202,6 +202,9 @@
        before net.js/script.js. Server mode is additive; if it's absent or the
        health probe fails, the app stays on the peer-to-peer path. -->
   <script src="config.js"></script>
+  <!-- engine.js: pure, DOM-free game logic shared with the server (window.Engine).
+       Must load before script.js, which calls it for the judgement modes. -->
+  <script src="engine.js"></script>
   <script src="net.js"></script>
   <script src="script.js"></script>
 
